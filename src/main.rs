@@ -11,7 +11,7 @@ use auto_editor::{
 };
 use clap::Parser;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -113,6 +113,68 @@ fn parse_duration_frames(spec: &str, tb: &Timebase) -> Result<usize> {
     let m = Margin::parse(spec, tb)
         .map_err(|e| anyhow::anyhow!("Invalid duration '{}': {}", spec, e))?;
     Ok(m.start_frames.max(0) as usize)
+}
+
+/// Returns `true` if `a` and `b` refer to the same existing file on disk.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Resolves the output path for export or direct render mode, placing default-named
+/// outputs inside `-o` when `-o` is a directory, and rejecting outputs that would
+/// overwrite the input file.
+fn resolve_output_path(
+    input: &Path,
+    output: Option<&Path>,
+    export_ext: Option<&str>,
+) -> Result<PathBuf> {
+    let default_filename = || -> PathBuf {
+        let stem = input
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("output");
+        if let Some(ext) = export_ext {
+            PathBuf::from(format!("{}.{}", stem, ext))
+        } else {
+            let ext = input.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+            PathBuf::from(format!("{}_ALTERED.{}", stem, ext))
+        }
+    };
+
+    let resolved = match output {
+        None => {
+            if let Some(ext) = export_ext {
+                let mut p = input.to_path_buf();
+                p.set_extension(ext);
+                p
+            } else {
+                default_filename()
+            }
+        }
+        Some(out) => {
+            let raw = out.to_string_lossy();
+            let has_trailing_sep = raw.ends_with('/') || raw.ends_with('\\');
+            if out.is_dir() {
+                out.join(default_filename())
+            } else if has_trailing_sep {
+                anyhow::bail!("Output directory does not exist: {}", out.display());
+            } else {
+                out.to_path_buf()
+            }
+        }
+    };
+
+    if is_same_file(input, &resolved) {
+        anyhow::bail!(
+            "The output would overwrite an input: {}",
+            resolved.display()
+        );
+    }
+
+    Ok(resolved)
 }
 
 fn main() -> Result<()> {
@@ -277,11 +339,11 @@ fn main() -> Result<()> {
 
     if let Some(fmt) = export_format {
         let rendered = export_timeline(&timeline, fmt)?;
-        let out_path = cli.output.unwrap_or_else(|| {
-            let mut p = cli.input.clone();
-            p.set_extension(fmt.default_extension());
-            p
-        });
+        let out_path = resolve_output_path(
+            &cli.input,
+            cli.output.as_deref(),
+            Some(fmt.default_extension()),
+        )?;
 
         fs::write(&out_path, rendered)
             .with_context(|| format!("Failed to write export to {}", out_path.display()))?;
@@ -291,19 +353,7 @@ fn main() -> Result<()> {
     }
 
     // Direct render mode via FFmpeg
-    let out_media = cli.output.unwrap_or_else(|| {
-        let stem = cli
-            .input
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("output");
-        let ext = cli
-            .input
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mp4");
-        PathBuf::from(format!("{}_ALTERED.{}", stem, ext))
-    });
+    let out_media = resolve_output_path(&cli.input, cli.output.as_deref(), None)?;
 
     let render_opts = RenderOptions {
         output_path: out_media.clone(),
@@ -355,5 +405,45 @@ mod tests {
         assert_eq!(cli.video_speed, 1.25);
         assert_eq!(cli.min_cut_length.as_deref(), Some("0.3s"));
         assert_eq!(cli.min_clip_length.as_deref(), Some("0.1s"));
+    }
+
+    #[test]
+    fn test_resolve_output_refuses_input_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("victim.mp4");
+        fs::write(&input, b"video").unwrap();
+
+        let err = resolve_output_path(&input, Some(&input), None).unwrap_err();
+        assert!(err.to_string().contains("overwrite an input"));
+
+        let dot_path = dir.path().join("./victim.mp4");
+        let err = resolve_output_path(&input, Some(&dot_path), None).unwrap_err();
+        assert!(err.to_string().contains("overwrite an input"));
+
+        let json_input = dir.path().join("timeline.json");
+        fs::write(&json_input, b"{}").unwrap();
+        let err = resolve_output_path(&json_input, None, Some("json")).unwrap_err();
+        assert!(err.to_string().contains("overwrite an input"));
+    }
+
+    #[test]
+    fn test_resolve_output_directory_handling() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("example.mp4");
+        fs::write(&input, b"video").unwrap();
+
+        let out_dir = dir.path().join("clips");
+        fs::create_dir(&out_dir).unwrap();
+
+        let resolved = resolve_output_path(&input, Some(&out_dir), None).unwrap();
+        assert_eq!(resolved, out_dir.join("example_ALTERED.mp4"));
+
+        let with_slash = PathBuf::from(format!("{}/", out_dir.display()));
+        let resolved = resolve_output_path(&input, Some(&with_slash), Some("xml")).unwrap();
+        assert_eq!(resolved, out_dir.join("example.xml"));
+
+        let missing_dir = dir.path().join("nonexistent/");
+        let err = resolve_output_path(&input, Some(&missing_dir), None).unwrap_err();
+        assert!(err.to_string().contains("Output directory does not exist"));
     }
 }
